@@ -1,0 +1,19 @@
+{
+  "name": "@stratum/workshop",
+  "private": true,
+  "description": "Stratum's agent workshop: a reusable GitHub Actions workflow that turns contracted Stratum issues into merged changes.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "lint": "biome check scripts tests vitest.config.ts package.json biome.json"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "1.9.4",
+    "vitest": "4.1.12",
+    "yaml": "2.9.1"
+  }
+}
