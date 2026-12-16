@@ -106,6 +106,7 @@ the run at the gate:
 | `daily_tasks` | 2 | New tasks the workshop may start in a Central-time day. Resuming or reviewing an existing task doesn't count |
 | `foreman_max_turns`, `foreman_budget_usd` | 60, 3 | Caps on one foreman run |
 | `max_turns`, `budget_usd` | 200, 12 | Caps on one role run |
+| `rebuild_packages` | `@biomejs/biome esbuild workerd` | The only packages whose install scripts run; the role job installs everything else with scripts off |
 
 ## Turning it off
 
@@ -350,6 +351,10 @@ report adds them up.
   - Before Claude Code starts, the job removes the runner's sudo rights and stops
     Docker, and refuses to start the agent if sudo still works. Without root, the
     agent can't read another user's process memory or environment.
+  - Dependencies are installed only after that, as the unprivileged runner
+    user, with `npm ci --ignore-scripts`; only the packages in
+    `rebuild_packages` run their install scripts, through `npm rebuild`. No
+    package's install script runs with root or before the relay is in place.
   - The plan and record steps, which use the token directly, run in jobs of
     their own on fresh machines. The agent jobs pass them only a plan and a
     usage file.

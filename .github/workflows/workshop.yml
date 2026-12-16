@@ -86,6 +86,10 @@ on:
         description: "Each role agent's spend cap, in US dollars"
         type: string
         default: "12"
+      rebuild_packages:
+        description: "The only packages whose install scripts run, space-separated npm names; every other package installs with scripts off"
+        type: string
+        default: "@biomejs/biome esbuild workerd"
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
         required: true
@@ -651,10 +655,6 @@ jobs:
           node-version: "22"
           # No npm cache: an agent in this job could poison what later runs restore.
 
-      - name: Install
-        if: matrix.role != 'reviewer'
-        run: npm ci
-
       # The designer takes screenshots with the Google Chrome the runner image
       # ships (Playwright's `--channel chrome`), so nothing is downloaded:
       # Playwright's own browser builds come from a Cloud Storage bucket this
@@ -732,6 +732,28 @@ jobs:
           if sudo -n true 2>/dev/null; then
             echo "::error::sudo still works after removing the runner's sudoers entry; refusing to start the agent."
             exit 1
+          fi
+
+      # Dependencies go in only now, as the unprivileged runner user, after the
+      # relay and the sandbox are in place. Lifecycle scripts are off; only the
+      # packages the caller names in rebuild_packages, pinned by its lockfile,
+      # run theirs.
+      - name: Install
+        if: matrix.role != 'reviewer'
+        env:
+          REBUILD_PACKAGES: ${{ inputs.rebuild_packages }}
+        run: |
+          npm ci --ignore-scripts
+          set -f # split the list into words, never into file names
+          for name in $REBUILD_PACKAGES; do
+            if ! printf '%s' "$name" | grep -Eq '^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$'; then
+              echo "::error::rebuild_packages holds a name that is not an npm package name"
+              exit 1
+            fi
+          done
+          if [ -n "$REBUILD_PACKAGES" ]; then
+            # shellcheck disable=SC2086 # one word per package name, checked above
+            npm rebuild $REBUILD_PACKAGES
           fi
 
       - name: ${{ matrix.role }}
