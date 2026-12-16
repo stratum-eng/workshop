@@ -3637,6 +3637,41 @@ describe("the workflow", () => {
     for (const step of steps) expect(String(step.run ?? "")).not.toMatch(/playwright\S* install/);
   });
 
+  it("installs dependencies only after root is dropped, with lifecycle scripts off (SI-303)", () => {
+    const steps = job(workflow, "work").steps;
+    const names = steps.map((step) => step.name);
+    const install = names.indexOf("Install");
+    expect(install).toBeGreaterThan(names.indexOf("Drop root for the agent"));
+    expect(install).toBeGreaterThan(names.indexOf("Start the Stratum relay"));
+    const claude = steps.findIndex((step) =>
+      step.uses?.startsWith("anthropics/claude-code-action"),
+    );
+    expect(install).toBeLessThan(claude);
+    const step = steps[install] as Step & { env?: Record<string, string> };
+    const run = String(step.run ?? "");
+    expect(run.split("\n")[0]?.trim()).toBe("npm ci --ignore-scripts");
+    // The caller's list reaches the shell only through the environment, and
+    // each name is checked before npm sees it.
+    expect(step.env?.REBUILD_PACKAGES).toBe("${{ inputs.rebuild_packages }}");
+    expect(run).not.toContain("${{");
+    expect(run).toContain("grep -Eq");
+    expect(run).toContain("npm rebuild $REBUILD_PACKAGES");
+    const inputs = (
+      workflow.on as { workflow_call: { inputs: Record<string, { default?: string }> } }
+    ).workflow_call.inputs;
+    expect(inputs.rebuild_packages?.default).toBe("@biomejs/biome esbuild workerd");
+    // No step in any job runs an install with scripts on.
+    for (const [jobName, j] of Object.entries(workflow.jobs)) {
+      for (const s of j.steps) {
+        for (const line of String(s.run ?? "").split("\n")) {
+          if (/\bnpm (ci|install|i)\b/.test(line)) {
+            expect(line, `${jobName}: ${s.name}`).toContain("--ignore-scripts");
+          }
+        }
+      }
+    }
+  });
+
   it("limits outbound traffic and sandboxes commands in every agent job", () => {
     const agentJobs: [string, Job][] = [
       ["foreman", job(workflow, "foreman")],
