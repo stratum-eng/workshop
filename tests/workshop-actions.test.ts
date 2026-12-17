@@ -60,15 +60,20 @@ import {
   isWorkshopPull,
   looksLikeCredential,
   mergeDecision,
+  mergeMode,
   mergePass,
+  mergeableWorkshopIssue,
   namesIssue,
+  outOfBoundsPaths,
   outsideWorkListing,
   outsideWorkOn,
   parkedMarker,
   parseWorkshopSection,
+  protectionReasonKind,
   record,
   redactCredentials,
   redactForPosting,
+  requestingReviewers,
   reviewRunName,
   runCarriesCredential,
   secretPieces,
@@ -77,9 +82,11 @@ import {
   stoppedAtCap,
   stratumBase,
   stratumClient,
+  stratumMergeOutcome,
   stringsIn,
   toCount,
   trustedFeedback,
+  unresolvedStratumThreads,
   usageEntries,
   usageFromExecution,
   usageLine,
@@ -2581,6 +2588,234 @@ describe("the Stratum client", () => {
   });
 });
 
+describe("where the merge pass merges (SI-297)", () => {
+  const here = { owner: "stratum-eng", repo: "stratum" };
+
+  it("reads forge mode from an enabled mirror to this repository, and layer mode from none or a disabled one", () => {
+    expect(
+      mergeMode({ ...here, mirror: { mirror: { repo: "Stratum-Eng/Stratum", enabled: true } } })
+        .mode,
+    ).toBe("forge");
+    expect(mergeMode({ ...here, mirror: { mirror: null } }).mode).toBe("layer");
+    expect(
+      mergeMode({ ...here, mirror: { mirror: { repo: "stratum-eng/stratum", enabled: false } } })
+        .mode,
+    ).toBe("layer");
+  });
+
+  it("can't tell from an answer it can't read, or a mirror to another repository", () => {
+    for (const mirror of [
+      undefined,
+      null,
+      "forge",
+      {},
+      { mirror: "on" },
+      { mirror: { repo: "stratum-eng/stratum" } },
+      { mirror: { repo: "stratum-eng/stratum", enabled: "true" } },
+      { mirror: { enabled: true } },
+      { mirror: { repo: "someone/stratum", enabled: true } },
+    ]) {
+      expect(mergeMode({ ...here, mirror }).mode, JSON.stringify(mirror)).toBe("unknown");
+    }
+  });
+
+  it("takes WORKSHOP_MERGE_IN over the mirror, and nothing but stratum or github", () => {
+    const none = { mirror: null };
+    expect(mergeMode({ ...here, mirror: none, override: "stratum" }).mode).toBe("forge");
+    expect(mergeMode({ ...here, mirror: none, override: "github" }).mode).toBe("layer");
+    expect(mergeMode({ ...here, mirror: none, override: "GitHub" }).mode).toBe("unknown");
+    expect(mergeMode({ ...here, mirror: none, override: "" }).mode).toBe("layer");
+  });
+
+  it("maps each of Stratum's merge answers to what the pass does", () => {
+    const refusal = (status: number, code: string, reasons: string[] = []) =>
+      stratumMergeOutcome({ ok: false, status, code, message: "m", reasons }).action;
+    expect(stratumMergeOutcome({ ok: true, merged: true, commit: "abc" }).action).toBe("merged");
+    expect(
+      stratumMergeOutcome({ ok: true, merged: true, postMerge: { status: "passed" } }).action,
+    ).toBe("merged");
+    expect(
+      stratumMergeOutcome({ ok: true, merged: true, postMerge: { status: "reverted" } }).action,
+    ).toBe("reverted");
+    // An answer that doesn't say it merged isn't a merge.
+    expect(stratumMergeOutcome({ ok: true, merged: false, status: 200 }).action).toBe("error");
+    for (const code of [
+      "EVALUATION_PENDING",
+      "MERGE_FROZEN",
+      "MERGE_FREEZE_UNVERIFIABLE",
+      "BASE_UNVERIFIABLE",
+      "WORKSPACE_UNVERIFIABLE",
+    ]) {
+      expect(refusal(409, code), code).toBe("wait");
+    }
+    for (const code of [
+      "STALE_WORKSPACE",
+      "STALE_BASE",
+      "WORKSPACE_BEHIND",
+      "MERGE_CONFLICT",
+      "EVALUATION_MISSING",
+    ]) {
+      expect(refusal(409, code), code).toBe("blocked");
+    }
+    expect(refusal(409, "EXTERNAL_NOT_IMPORTED")).toBe("person");
+    expect(refusal(409, "PR_HEAD_MOVED")).toBe("person");
+    expect(refusal(400, "")).toBe("error");
+    expect(refusal(401, "")).toBe("error");
+    expect(refusal(403, "")).toBe("error");
+    expect(refusal(404, "")).toBe("error");
+    expect(refusal(500, "")).toBe("error");
+    // Protection: blocked beats a person, a person beats waiting.
+    const protection = (reasons: string[]) => refusal(403, "PROTECTION_BLOCKED", reasons);
+    expect(protection(["Evaluation is still pending"])).toBe("wait");
+    expect(protection(["Required check 'Lint' is queued"])).toBe("wait");
+    expect(protection(["Requires 2 approvals, has 1"])).toBe("person");
+    expect(protection(["Requires 1 approval, has 0", "Required check 'Lint' is queued"])).toBe(
+      "person",
+    );
+    expect(protection(["Required check 'Lint' failed", "Requires 1 approval, has 0"])).toBe(
+      "blocked",
+    );
+    expect(protection(["Required evaluator 'llm' has not run"])).toBe("blocked");
+    expect(protection(["Something new"])).toBe("blocked");
+    expect(protection([])).toBe("blocked");
+  });
+
+  it("reads a protection reason as a person's, a wait or a block", () => {
+    expect(protectionReasonKind("Requires 1 approval, has 0")).toBe("person");
+    expect(protectionReasonKind("Required check 'Unit Tests' is still running")).toBe("wait");
+    expect(
+      protectionReasonKind(
+        "This project runs first-party CI, but .stratum/ci.yaml could not be read from the base branch to confirm which steps are required; try again",
+      ),
+    ).toBe("wait");
+    expect(protectionReasonKind("Required check 'Lint' did not report before its deadline")).toBe(
+      "blocked",
+    );
+    expect(protectionReasonKind(undefined)).toBe("blocked");
+  });
+
+  it("takes the workshop's own accepted changes whose verdict holds, with or without a pull request", () => {
+    const trusted = { userId: "usr_owner", agentIds: new Set(["agt_owner"]) };
+    const change = {
+      id: "chg_a",
+      status: "accepted",
+      evaluatedSha: SHA,
+      workspaceHeadSha: SHA,
+      createdByUserId: "usr_owner",
+      description: "Workshop: SI-67",
+    };
+    expect(mergeableWorkshopIssue(change, trusted)).toBe(67);
+    expect(mergeableWorkshopIssue({ ...change, githubPrNumber: 900 }, trusted)).toBe(67);
+    expect(mergeableWorkshopIssue({ ...change, agentId: "agt_owner" }, trusted)).toBe(67);
+    expect(mergeableWorkshopIssue({ ...change, agentId: "agt_other" }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue({ ...change, createdByUserId: "usr_x" }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue({ ...change, status: "approved" }, trusted)).toBeNull();
+    expect(
+      mergeableWorkshopIssue({ ...change, status: "approved", evalPassed: true }, trusted),
+    ).toBe(67);
+    expect(mergeableWorkshopIssue({ ...change, status: "promoted" }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue({ ...change, workspaceHeadSha: "f" }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue({ ...change, evaluatedSha: undefined }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue({ ...change, description: "SI-67" }, trusted)).toBeNull();
+    expect(mergeableWorkshopIssue(change, undefined)).toBeNull();
+  });
+
+  it("finds out-of-bounds paths among a change's files, old names of renames included", () => {
+    expect(
+      outOfBoundsPaths([
+        { filename: "src/a.ts" },
+        { filename: "src/b.ts", previous_filename: ".github/workflows/ci.yml" },
+        { filename: "package.json" },
+        { filename: "package.json" },
+      ]),
+    ).toEqual([".github/workflows/ci.yml", "package.json"]);
+    expect(outOfBoundsPaths([{ filename: "src/a.ts" }])).toEqual([]);
+  });
+
+  it("counts requested changes by each reviewer's latest verdict, and open threads by their roots", () => {
+    expect(
+      requestingReviewers([
+        { reviewerId: "a", verdict: "request_changes" },
+        { reviewerId: "a", verdict: "comment" },
+        { reviewerId: "b", verdict: "request_changes" },
+        { reviewerId: "b", verdict: "approve" },
+        { reviewerId: "c", verdict: "comment" },
+      ]),
+    ).toEqual(["a"]);
+    expect(
+      unresolvedStratumThreads([
+        { id: "1", resolved: false },
+        { id: "2", resolved: true },
+        { id: "3", parentCommentId: "2", resolved: false },
+        { id: "4" },
+      ]),
+    ).toBe(2);
+  });
+
+  it("asks Stratum to merge with no force and no strategy, and encodes the change id", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ merged: true, commit: "abc1234def", postMerge: { status: "skipped" } }),
+    );
+    const client = stratumClient({
+      token: "t0k",
+      baseUrl: "https://app.usestratum.dev",
+      project: "@stratum/stratum",
+      fetchImpl,
+    });
+    const result = await client.merge("chg_a/../x?force=true");
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://app.usestratum.dev/api/changes/chg_a%2F..%2Fx%3Fforce%3Dtrue/merge");
+    expect(init.method).toBe("POST");
+    expect(init.redirect).toBe("manual");
+    expect(init.body).toBe("{}");
+    expect(result).toMatchObject({ ok: true, merged: true, commit: "abc1234def" });
+
+    const refused = stratumClient({
+      token: "t0k",
+      baseUrl: "https://app.usestratum.dev",
+      project: "@stratum/stratum",
+      fetchImpl: async () =>
+        Response.json(
+          {
+            error: "Merge blocked by branch protection",
+            code: "PROTECTION_BLOCKED",
+            reasons: ["x"],
+          },
+          { status: 403 },
+        ),
+    });
+    expect(await refused.merge("chg_a")).toMatchObject({
+      ok: false,
+      status: 403,
+      code: "PROTECTION_BLOCKED",
+      reasons: ["x"],
+      merged: false,
+    });
+
+    const redirected = stratumClient({
+      token: "t0k",
+      baseUrl: "https://app.usestratum.dev",
+      project: "@stratum/stratum",
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location: "/x" } }),
+    });
+    await expect(redirected.merge("chg_a")).rejects.toThrow(/redirect/);
+  });
+
+  it("reads the mirror at the project's own path", async () => {
+    const fetchImpl = vi.fn(async () => Response.json({ mirror: null }));
+    const client = stratumClient({
+      token: "t0k",
+      baseUrl: "https://app.usestratum.dev",
+      project: "@stratum/stratum",
+      fetchImpl,
+    });
+    expect(await client.mirror()).toEqual({ mirror: null });
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe(
+      "https://app.usestratum.dev/api/projects/@stratum/stratum/mirror",
+    );
+  });
+});
+
 describe("credentials in what agents write", () => {
   // Built from parts so this file holds nothing a secret scanner reads as a key.
   const shapes = [
@@ -3129,15 +3364,54 @@ describe("the merge pass", () => {
       },
     ] as unknown[],
     reviewJobs = {} as Record<number, unknown[]>,
+    // The project's push mirror as Stratum answers it (SI-297): none means
+    // layer mode, which every test above this option was written for.
+    mirror = { status: 200, body: { mirror: null } } as { status: number; body: unknown },
+    mergeIn = undefined as string | undefined,
+    // Forge mode: each change as GET /api/changes/:id answers it, its reviews and
+    // comments, the merge's answer, and the checks pull requests on GitHub.
+    changeViews = {} as Record<string, unknown>,
+    changeReviews = {} as Record<string, unknown[]>,
+    changeComments = {} as Record<string, unknown[]>,
+    mergeAnswer = {
+      status: 200,
+      body: { merged: true, commit: "abcdef0123456789", postMerge: { status: "skipped" } },
+    } as { status: number; body: unknown },
+    checksPulls = [] as { number: number; head: { ref: string } }[],
+    checksFiles = {} as Record<number, unknown[]>,
   }) {
     const calls: string[] = [];
     const patches: { issue: string; body: unknown }[] = [];
     const comments: { issue: string; body: string }[] = [];
     const promoted: string[] = [];
+    const stratumMerges: string[] = [];
+    const changeReads: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         const method = init.method ?? "GET";
+        const mergeMatch = url.match(
+          /^https:\/\/app\.usestratum\.dev\/api\/changes\/([^/?]+)\/merge(\?.*)?$/,
+        );
+        if (method === "POST" && mergeMatch) {
+          stratumMerges.push(`${decodeURIComponent(mergeMatch[1] ?? "")}${mergeMatch[2] ?? ""}`);
+          return Response.json(mergeAnswer.body, { status: mergeAnswer.status });
+        }
+        const changeMatch = url.match(
+          /^https:\/\/app\.usestratum\.dev\/api\/changes\/([^/?]+)(\/reviews|\/comments)?$/,
+        );
+        if (method === "GET" && changeMatch) {
+          const id = decodeURIComponent(changeMatch[1] ?? "");
+          changeReads.push(`${id}${changeMatch[2] ?? ""}`);
+          if (changeMatch[2] === "/reviews") {
+            return Response.json({ reviews: changeReviews[id] ?? [] });
+          }
+          if (changeMatch[2] === "/comments") {
+            return Response.json({ comments: changeComments[id] ?? [] });
+          }
+          const view = changeViews[id];
+          return view ? Response.json(view) : new Response("missing", { status: 404 });
+        }
         const promoteMatch = url.match(
           /^https:\/\/app\.usestratum\.dev\/api\/changes\/([^/]+)\/github-pr$/,
         );
@@ -3153,11 +3427,14 @@ describe("the merge pass", () => {
         }
         const path = url.replace("https://app.usestratum.dev/api/projects/@stratum/stratum", "");
         calls.push(`${method} ${path}`);
+        if (method === "GET" && path === "/mirror") {
+          return Response.json(mirror.body, { status: mirror.status });
+        }
         const commentsOf = Number(path.match(/^\/issues\/(\d+)\/comments\?/)?.[1]);
         if (method === "GET" && commentsOf) {
           return Response.json({ comments: existingComments[commentsOf] ?? [] });
         }
-        const listed = path.match(/^\/changes\?status=(\w+)$/)?.[1];
+        const listed = path.match(/^\/changes\?status=(\w+)(&limit=\d+)?$/)?.[1];
         if (method === "GET" && listed) {
           return Response.json({
             changes: changes.filter((c) => (c as { status?: string }).status === listed),
@@ -3180,6 +3457,7 @@ describe("the merge pass", () => {
     );
     vi.stubEnv("STRATUM_API_TOKEN", "t0k");
     vi.stubEnv("WORKSHOP_SCOREBOARD", "700");
+    if (mergeIn !== undefined) vi.stubEnv("WORKSHOP_MERGE_IN", mergeIn);
 
     const dispatches: unknown[] = [];
     const merges: unknown[] = [];
@@ -3187,11 +3465,19 @@ describe("the merge pass", () => {
     const github = {
       rest: {
         pulls: {
-          list: vi.fn(async ({ state }: { state: string }) => ({
-            data: state === "open" ? open : closed,
+          list: vi.fn(async ({ state, head }: { state: string; head?: string }) => ({
+            data: head
+              ? checksPulls.filter((pr) => `stratum-eng:${pr.head.ref}` === head)
+              : state === "open"
+                ? open
+                : closed,
           })),
-          get: data(openPr),
-          listFiles: data([{ filename: "src/github/webhooks.ts" }]),
+          get: vi.fn(async ({ pull_number }: { pull_number: number }) => ({
+            data: checksPulls.find((pr) => pr.number === pull_number) ?? openPr,
+          })),
+          listFiles: vi.fn(async ({ pull_number }: { pull_number: number }) => ({
+            data: checksFiles[pull_number] ?? [{ filename: "src/github/webhooks.ts" }],
+          })),
           listReviews: data([]),
           merge: vi.fn(async (args: unknown) => {
             merges.push(args);
@@ -3250,7 +3536,19 @@ describe("the merge pass", () => {
         vi.unstubAllEnvs();
       }
     };
-    return { run, calls, patches, comments, promoted, dispatches, merges, core };
+    return {
+      run,
+      calls,
+      patches,
+      comments,
+      promoted,
+      dispatches,
+      merges,
+      core,
+      github,
+      stratumMerges,
+      changeReads,
+    };
   }
 
   it("waits for the cap to reset when today's review stopped at the daily cap, and dispatches none", async () => {
@@ -3570,6 +3868,440 @@ describe("the merge pass", () => {
     const f = fakes({ closed: [fromFork] });
     await f.run();
     expect(f.patches).toEqual([]);
+  });
+
+  describe("in forge mode (SI-297)", () => {
+    const forgeMirror = {
+      status: 200,
+      body: { mirror: { repo: "stratum-eng/stratum", enabled: true, state: "ok" } },
+    };
+    const forgeChange = {
+      ...acceptedChange,
+      id: "chg_forge",
+      title: "Match the PR number\nin webhooks",
+    };
+    const checksPull = (overrides: Record<string, unknown> = {}) => ({
+      number: 950,
+      state: "open",
+      draft: true,
+      changed_files: 1,
+      head: {
+        ref: "stratum/checks/chg_forge",
+        sha: SHA,
+        repo: { full_name: "stratum-eng/stratum" },
+      },
+      base: { ref: "main", repo: { full_name: "stratum-eng/stratum" } },
+      ...overrides,
+    });
+    /** A forge-mode pass with one mergeable workshop change, and an open workshop PR on GitHub. */
+    const forge = (options: Parameters<typeof fakes>[0] = {}) =>
+      fakes({
+        mirror: forgeMirror,
+        open: [openPr],
+        issues: { 67: ownClaimed },
+        changes: [forgeChange],
+        changeViews: { chg_forge: { change: forgeChange, reviewPending: false } },
+        checksPulls: [checksPull()],
+        checksFiles: { 950: [{ filename: "src/github/webhooks.ts" }] },
+        ...options,
+      });
+    const summaryOf = (f: ReturnType<typeof fakes>) =>
+      f.core.summary.addRaw.mock.calls.map((call) => String(call[0])).join("\n");
+
+    it("merges through Stratum, finishes the task, and never merges, promotes, reviews or dispatches on GitHub", async () => {
+      const f = forge();
+      await f.run();
+
+      expect(f.stratumMerges).toEqual(["chg_forge"]);
+      expect(f.merges).toEqual([]);
+      expect(f.github.rest.pulls.merge).not.toHaveBeenCalled();
+      expect(f.promoted).toEqual([]);
+      expect(f.dispatches).toEqual([]);
+      expect(f.github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
+      expect(f.github.graphql).not.toHaveBeenCalled();
+      expect(f.core.warning).not.toHaveBeenCalled();
+      expect(f.patches.map((p) => p.body)).toEqual([
+        { body: withWorkshopStatus(ownClaimed.body, "merged in Stratum (change chg_forge)") },
+        { status: "closed" },
+      ]);
+      const onIssue = f.comments.filter((c) => c.issue === "/issues/67/comments");
+      expect(onIssue.map((c) => c.body)).toEqual([
+        "Merged by the workshop in Stratum (change chg_forge, commit abcdef0). Stratum pushes it to the GitHub mirror, whose push starts CI - Main Branch, which deploys it.",
+      ]);
+      expect(f.comments.filter((c) => c.issue === "/issues/700/comments")).toEqual([
+        {
+          issue: "/issues/700/comments",
+          body: `${MERGED_MARKER} SI-67 in Stratum change chg_forge (Match the PR number in webhooks), commit abcdef0`,
+        },
+      ]);
+      expect(f.core.setOutput).toHaveBeenCalledWith("merged", "1");
+      expect(summaryOf(f)).toContain("Forge mode (the project mirrors to stratum-eng/stratum)");
+    });
+
+    it("never asks Stratum to force a merge", async () => {
+      const f = forge();
+      await f.run();
+      expect(f.stratumMerges.every((merge) => !merge.includes("?"))).toBe(true);
+    });
+
+    it("merges a change that still carries a pull request number from layer mode", async () => {
+      const promoted = { ...forgeChange, githubPrNumber: 900 };
+      const f = forge({
+        changes: [promoted],
+        changeViews: { chg_forge: { change: promoted, reviewPending: false } },
+      });
+      await f.run();
+      expect(f.stratumMerges).toEqual(["chg_forge"]);
+    });
+
+    it("forges ahead without reading the mirror when WORKSHOP_MERGE_IN is stratum", async () => {
+      const f = forge({ mergeIn: "stratum", mirror: { status: 500, body: {} } });
+      await f.run();
+      expect(f.calls).not.toContain("GET /mirror");
+      expect(f.stratumMerges).toEqual(["chg_forge"]);
+    });
+
+    it("merges on GitHub, as before, when WORKSHOP_MERGE_IN is github or the mirror is disabled", async () => {
+      for (const options of [
+        { mergeIn: "github", mirror: forgeMirror },
+        {
+          mirror: {
+            status: 200,
+            body: { mirror: { repo: "stratum-eng/stratum", enabled: false } },
+          },
+        },
+      ]) {
+        const f = fakes({ open: [openPr], ...options });
+        await f.run();
+        expect(f.merges).toHaveLength(1);
+        expect(f.stratumMerges).toEqual([]);
+      }
+    });
+
+    it("does nothing at all when the mode can't be told", async () => {
+      for (const options of [
+        { mirror: { status: 500, body: { error: "down" } } },
+        { mirror: { status: 403, body: { error: "Project access denied" } } },
+        { mirror: { status: 200, body: { ok: true } } },
+        { mirror: { status: 200, body: { mirror: { repo: "stratum-eng/stratum" } } } },
+        {
+          mirror: {
+            status: 200,
+            body: { mirror: { repo: "someone/elsewhere", enabled: true } },
+          },
+        },
+        { mergeIn: "both" },
+      ]) {
+        const f = forge({ changes: [acceptedChange, forgeChange], ...options });
+        await f.run();
+        expect(f.stratumMerges).toEqual([]);
+        expect(f.merges).toEqual([]);
+        expect(f.promoted).toEqual([]);
+        expect(f.dispatches).toEqual([]);
+        expect(f.patches).toEqual([]);
+        expect(f.comments).toEqual([]);
+        expect(f.github.rest.pulls.list).not.toHaveBeenCalled();
+        expect(f.core.setOutput).toHaveBeenCalledWith("merged", "0");
+        expect(summaryOf(f)).toContain("the merge mode is unknown");
+      }
+    });
+
+    it("merges nothing someone else opened, or for a task that isn't the workshop's to finish", async () => {
+      const others = [
+        { ...forgeChange, id: "chg_stranger", createdByUserId: "usr_stranger" },
+        { ...forgeChange, id: "chg_foreign_agent", agentId: "agt_other" },
+        { ...forgeChange, id: "chg_not_claimed", description: "Workshop: SI-68" },
+        { ...forgeChange, id: "chg_untrusted_issue", description: "Workshop: SI-69" },
+        { ...forgeChange, id: "chg_no_line", description: "Fixes SI-67" },
+        { ...forgeChange, id: "chg_unpassed", status: "approved", evalPassed: false },
+        { ...forgeChange, id: "chg_stale", workspaceHeadSha: "f".repeat(40) },
+        { ...forgeChange, id: "chg_open", status: "open" },
+      ];
+      const f = forge({
+        issues: {
+          67: ownClaimed,
+          68: { ...ownClaimed, number: 68, body: contract("contracted") },
+          69: { ...ownClaimed, number: 69, authorId: "usr_stranger" },
+        },
+        changes: others,
+        changeViews: Object.fromEntries(
+          others.map((change) => [change.id, { change, reviewPending: false }]),
+        ),
+      });
+      await f.run();
+      expect(f.stratumMerges).toEqual([]);
+      expect(f.patches).toEqual([]);
+    });
+
+    it("merges the one the owner's agent opened, approved with its gates passed", async () => {
+      const byAgent = { ...forgeChange, status: "approved", agentId: "agt_owner" };
+      const f = forge({
+        changes: [byAgent],
+        changeViews: { chg_forge: { change: byAgent, reviewPending: false } },
+      });
+      await f.run();
+      expect(f.stratumMerges).toEqual(["chg_forge"]);
+    });
+
+    it("leaves a parked task alone", async () => {
+      const parked = {
+        ...ownClaimed,
+        body: withWorkshopStatus(ownClaimed.body, `${PARKED_FOR_PERSON}: change chg_forge`),
+      };
+      const f = forge({ issues: { 67: parked } });
+      await f.run();
+      expect(f.stratumMerges).toEqual([]);
+      expect(f.patches).toEqual([]);
+    });
+
+    it("leaves a change that touches out-of-bounds paths, a rename's old path included, to a person", async () => {
+      const f = forge({
+        checksFiles: {
+          950: [{ filename: "src/moved.mjs", previous_filename: "scripts/workshop.mjs" }],
+        },
+      });
+      await f.run();
+      expect(f.stratumMerges).toEqual([]);
+      expect(summaryOf(f)).toContain(
+        "skip (touches out-of-bounds paths (scripts/workshop.mjs); a person handles it)",
+      );
+    });
+
+    it("leaves a change to a person when GitHub can't vouch for its file list", async () => {
+      for (const pulls of [
+        [],
+        [checksPull({ head: { ...checksPull().head, sha: "f".repeat(40) } })],
+        [checksPull({ head: { ...checksPull().head, repo: { full_name: "someone/stratum" } } })],
+        [checksPull({ base: { ref: "release", repo: { full_name: "stratum-eng/stratum" } } })],
+        [checksPull({ changed_files: 4 })],
+        [checksPull(), checksPull({ number: 951 })],
+      ]) {
+        const f = forge({ checksPulls: pulls });
+        await f.run();
+        expect(f.stratumMerges).toEqual([]);
+        expect(f.patches).toEqual([]);
+        expect(summaryOf(f)).toContain("a person handles it");
+      }
+    });
+
+    it("waits while the AI review runs, and is blocked by requested changes or an open thread", async () => {
+      const cases: [Parameters<typeof fakes>[0], string][] = [
+        [
+          { changeViews: { chg_forge: { change: forgeChange, reviewPending: true } } },
+          "wait (Stratum's AI review is still running)",
+        ],
+        [
+          { changeViews: { chg_forge: { change: forgeChange } } },
+          "wait (Stratum's AI review is still running)",
+        ],
+        [
+          {
+            changeViews: {
+              chg_forge: { change: { ...forgeChange, evaluatedSha: "e".repeat(40) } },
+            },
+          },
+          "wait (the change moved since it was listed)",
+        ],
+        [
+          {
+            changeReviews: {
+              chg_forge: [
+                { reviewerId: "usr_lee", verdict: "request_changes" },
+                { reviewerId: "usr_lee", verdict: "comment" },
+              ],
+            },
+          },
+          "blocked (changes requested by usr_lee)",
+        ],
+        [
+          {
+            changeComments: {
+              chg_forge: [
+                { id: "c1", resolved: true },
+                { id: "c2", resolved: false },
+                { id: "c3", parentCommentId: "c1", resolved: false },
+              ],
+            },
+          },
+          "blocked (1 unresolved comment thread(s))",
+        ],
+      ];
+      for (const [options, line] of cases) {
+        const f = forge(options);
+        await f.run();
+        expect(f.stratumMerges).toEqual([]);
+        expect(summaryOf(f)).toContain(`SI-67 (change chg_forge): ${line}`);
+      }
+      // A later approval answers a request for changes.
+      const approved = forge({
+        changeReviews: {
+          chg_forge: [
+            { reviewerId: "usr_lee", verdict: "request_changes" },
+            { reviewerId: "usr_lee", verdict: "approve" },
+          ],
+        },
+      });
+      await approved.run();
+      expect(approved.stratumMerges).toEqual(["chg_forge"]);
+    });
+
+    it("reports each refusal Stratum gives, and finishes nothing", async () => {
+      const cases: [{ status: number; body: unknown }, string][] = [
+        [
+          {
+            status: 409,
+            body: { error: "Evaluation is still pending", code: "EVALUATION_PENDING" },
+          },
+          "wait (Evaluation is still pending)",
+        ],
+        [
+          {
+            status: 403,
+            body: {
+              error: "Merge blocked by branch protection",
+              code: "PROTECTION_BLOCKED",
+              reasons: ["Required check 'Unit Tests' is still running"],
+            },
+          },
+          "wait (Required check 'Unit Tests' is still running)",
+        ],
+        [
+          {
+            status: 403,
+            body: {
+              code: "PROTECTION_BLOCKED",
+              reasons: ["Required check 'Lint' failed", "Requires 1 approval, has 0"],
+            },
+          },
+          "blocked (Required check 'Lint' failed; Requires 1 approval, has 0)",
+        ],
+        [
+          {
+            status: 403,
+            body: { code: "PROTECTION_BLOCKED", reasons: ["Requires 1 approval, has 0"] },
+          },
+          "needs a person (Requires 1 approval, has 0); left as it is",
+        ],
+        [
+          { status: 409, body: { error: "Merge conflict", code: "MERGE_CONFLICT" } },
+          "blocked (Merge conflict)",
+        ],
+        [
+          { status: 401, body: { error: "Only authenticated users can trigger merges directly" } },
+          "error (Stratum answered 401: Only authenticated users can trigger merges directly)",
+        ],
+        [
+          {
+            status: 200,
+            body: {
+              merged: true,
+              commit: "abcdef0123456789",
+              postMerge: { status: "reverted", reason: "smoke test failed" },
+            },
+          },
+          "blocked (merged as abcdef0, then the post-merge check reverted it: smoke test failed; it needs a new change)",
+        ],
+      ];
+      for (const [mergeAnswer, line] of cases) {
+        const f = forge({ mergeAnswer });
+        await f.run();
+        expect(f.stratumMerges).toEqual(["chg_forge"]);
+        expect(f.patches).toEqual([]);
+        expect(f.comments).toEqual([]);
+        expect(f.core.setOutput).toHaveBeenCalledWith("merged", "0");
+        expect(summaryOf(f)).toContain(`SI-67 (change chg_forge): ${line}.`);
+      }
+    });
+
+    it("goes on to the next change when one fails", async () => {
+      const first = { ...forgeChange, id: "chg_first" };
+      const f = forge({
+        changes: [first, forgeChange],
+        // chg_first can't be read: an error line, then chg_forge merges.
+        changeViews: { chg_forge: { change: forgeChange, reviewPending: false } },
+      });
+      await f.run();
+      expect(f.stratumMerges).toEqual(["chg_forge"]);
+      expect(summaryOf(f)).toContain("SI-67 (change chg_first): error (");
+    });
+
+    it("finishes the task of a change merged in Stratum that an earlier pass couldn't finish", async () => {
+      const mergedChange = {
+        ...forgeChange,
+        status: "merged",
+        mergedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      };
+      const f = forge({ changes: [mergedChange] });
+      await f.run();
+      expect(f.stratumMerges).toEqual([]);
+      expect(f.patches.map((p) => p.body)).toEqual([
+        { body: withWorkshopStatus(ownClaimed.body, "merged in Stratum (change chg_forge)") },
+        { status: "closed" },
+      ]);
+      expect(f.comments.map((c) => c.body)).toEqual([
+        "Merged by the workshop in Stratum (change chg_forge). Stratum pushes it to the GitHub mirror, whose push starts CI - Main Branch, which deploys it.",
+      ]);
+      expect(summaryOf(f)).toContain("Closed SI-67, merged earlier in Stratum (change chg_forge).");
+
+      // Half done by an earlier pass: only what is left.
+      const half = {
+        ...ownClaimed,
+        body: withWorkshopStatus(ownClaimed.body, "merged in Stratum (change chg_forge)"),
+      };
+      const again = forge({
+        changes: [mergedChange],
+        issues: { 67: half },
+        existingComments: {
+          67: [ownComment("Merged by the workshop in Stratum (change chg_forge, commit abcdef0).")],
+        },
+      });
+      await again.run();
+      expect(again.patches.map((p) => p.body)).toEqual([{ status: "closed" }]);
+      expect(again.comments).toEqual([]);
+    });
+
+    it("leaves tasks alone for old merges, strangers' changes and other changes' tasks", async () => {
+      const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const f = forge({
+        issues: {
+          67: ownClaimed,
+          68: {
+            ...ownClaimed,
+            number: 68,
+            body: withWorkshopStatus(ownClaimed.body, "merged in Stratum (change chg_other)"),
+          },
+          69: { ...ownClaimed, number: 69, authorId: "usr_stranger" },
+        },
+        changes: [
+          { ...forgeChange, id: "chg_old", status: "merged", mergedAt: "2026-01-02T00:00:00Z" },
+          { ...forgeChange, id: "chg_no_time", status: "merged" },
+          {
+            ...forgeChange,
+            id: "chg_stranger",
+            status: "merged",
+            mergedAt: recent,
+            createdByUserId: "usr_stranger",
+          },
+          {
+            ...forgeChange,
+            id: "chg_mine",
+            status: "merged",
+            mergedAt: recent,
+            description: "Workshop: SI-68",
+          },
+          {
+            ...forgeChange,
+            id: "chg_their_issue",
+            status: "merged",
+            mergedAt: recent,
+            description: "Workshop: SI-69",
+          },
+        ],
+      });
+      await f.run();
+      expect(f.patches).toEqual([]);
+      expect(f.comments).toEqual([]);
+    });
   });
 });
 

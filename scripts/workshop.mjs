@@ -19,12 +19,17 @@
  *     variable, which must be exactly `on`; a hand-started dry run needs none),
  *     the off switch (an open `workshop-pause` Stratum issue), the release block,
  *     today's scoreboard issue and how many tasks today has started.
- *   - `mergePass`: promote an accepted workshop change its builder left
+ *   - `mergePass`: first read where the project merges (SI-297): an enabled
+ *     push mirror to this repository is forge mode, no mirror or a disabled
+ *     one is layer mode, anything else merges nothing this pass. In layer
+ *     mode, promote an accepted workshop change its builder left
  *     unpromoted, or park its task when only a person can promote it (SI-212);
  *     then, for each workshop pull request, mark it ready once every
  *     check is green (and start the Claude Code review, which a ready-for-review
  *     event from this token can't), then squash-merge it once the reviews have
- *     finished with nothing unresolved, and start the deploy.
+ *     finished with nothing unresolved, and start the deploy. In forge mode,
+ *     merge each accepted workshop change in Stratum instead, under the
+ *     project's merge protections, and leave GitHub's pull requests alone.
  *   - `checkPlan`: cap the foreman's assignments to the free slots and the
  *     day's task cap, and check each one against its Stratum issue.
  *   - `record`: write one run's token use to the scoreboard.
@@ -167,6 +172,22 @@ export function isOutOfBounds(path) {
     OUT_OF_BOUNDS_NAMES.includes(name) ||
     OUT_OF_BOUNDS_PREFIXES.some((prefix) => path.startsWith(prefix))
   );
+}
+
+/**
+ * The out-of-bounds paths among a change's files, as GitHub lists them
+ * (`{ filename, previous_filename }`), each once. Both merge paths ask this. A
+ * rename lists the old path as previous_filename: moving a protected file out
+ * of bounds changes it as much as editing it does.
+ */
+export function outOfBoundsPaths(files) {
+  return [
+    ...new Set(
+      (files ?? [])
+        .flatMap((file) => [file?.filename, file?.previous_filename])
+        .filter((path) => typeof path === "string" && isOutOfBounds(path)),
+    ),
+  ];
 }
 
 /**
@@ -618,15 +639,7 @@ export function mergeDecision({
     };
   }
 
-  // A rename lists the old path as previous_filename: moving a protected file
-  // out of bounds changes it as much as editing it does.
-  const outside = [
-    ...new Set(
-      files
-        .flatMap((file) => [file.filename, file.previous_filename])
-        .filter((path) => typeof path === "string" && isOutOfBounds(path)),
-    ),
-  ];
+  const outside = outOfBoundsPaths(files);
   if (outside.length > 0) {
     return {
       action: "skip",
@@ -915,6 +928,85 @@ export function stratumClient({ token, baseUrl, project, fetchImpl = fetch }) {
         code: typeof data?.code === "string" ? data.code : "",
         message: typeof data?.error === "string" ? data.error.slice(0, 300) : "",
         pullRequestNumber: data?.github?.pullRequestNumber ?? null,
+      };
+    },
+    /**
+     * The project's push mirror, `{ mirror: null | { repo, enabled, ... } }`
+     * (GET /api/projects/:namespace/:slug/mirror, project admins only). An
+     * enabled mirror means forge mode: changes merge in Stratum (SI-297).
+     */
+    mirror: async () => call("GET", "", undefined, `${base}/api/projects/${project}/mirror`),
+    /** One change, `{ change, reviewPending, ... }`. */
+    change: async (changeId) =>
+      call("GET", "", undefined, `${base}/api/changes/${encodeURIComponent(changeId)}`),
+    /** A change's review verdicts, oldest first. */
+    changeReviews: async (changeId) => {
+      const data = await call(
+        "GET",
+        "",
+        undefined,
+        `${base}/api/changes/${encodeURIComponent(changeId)}/reviews`,
+      );
+      if (!Array.isArray(data?.reviews)) throw new Error("Stratum listed no reviews array");
+      return data.reviews;
+    },
+    /** A change's comments, thread roots and replies, oldest first. */
+    changeComments: async (changeId) => {
+      const data = await call(
+        "GET",
+        "",
+        undefined,
+        `${base}/api/changes/${encodeURIComponent(changeId)}/comments`,
+      );
+      if (!Array.isArray(data?.comments)) throw new Error("Stratum listed no comments array");
+      return data.comments;
+    },
+    /**
+     * Merge a change in Stratum (SI-297), under the project's merge
+     * protections: never forced, with Stratum's default strategy, which goes
+     * through its serialized merge queue. Answers what Stratum said rather than
+     * throwing, because a refusal is an answer the caller acts on:
+     * `{ ok, status, code, message, reasons, merged, commit, postMerge }`.
+     */
+    merge: async (changeId) => {
+      const response = await fetchImpl(
+        `${base}/api/changes/${encodeURIComponent(changeId)}/merge`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error("Stratum POST merge answered with a redirect, which is refused");
+      }
+      // A refusal is `{ error, code?, reasons? }`; a merge is `{ merged, commit, postMerge }`.
+      const data = await response.json().catch(() => ({}));
+      return {
+        ok: response.ok,
+        status: response.status,
+        code: typeof data?.code === "string" ? data.code : "",
+        message: typeof data?.error === "string" ? data.error.slice(0, 300) : "",
+        reasons: Array.isArray(data?.reasons)
+          ? data.reasons.filter((reason) => typeof reason === "string").map((r) => r.slice(0, 300))
+          : [],
+        merged: data?.merged === true,
+        commit: typeof data?.commit === "string" ? data.commit : "",
+        postMerge:
+          data?.postMerge && typeof data.postMerge.status === "string"
+            ? {
+                status: data.postMerge.status,
+                reason:
+                  typeof data.postMerge.reason === "string"
+                    ? data.postMerge.reason.slice(0, 300)
+                    : "",
+              }
+            : null,
       };
     },
   };
@@ -1503,23 +1595,45 @@ async function unresolvedThreadCount(github, owner, repo, number) {
   return Math.max(count, 1);
 }
 
+/**
+ * What `finishIssue` writes for a merge on GitHub: the task's status, the
+ * start of its comment (how a later pass knows it is written) and the rest.
+ */
+function mergedOnGithub(prNumber, mergeSha) {
+  return {
+    status: `merged in PR #${prNumber}`,
+    note: `Merged by the workshop in GitHub PR #${prNumber}`,
+    rest: ` (commit ${mergeSha.slice(0, 7)}). CI - Main Branch deploys it, and posts "Deployed to production" on the pull request when production has it.`,
+  };
+}
+
+/** The status a task gets once its change merged in Stratum (SI-297). */
+export const mergedInStratumStatus = (changeId) => `merged in Stratum (change ${changeId})`;
+
+/**
+ * What `finishIssue` writes for a merge in Stratum (SI-297). The commit is
+ * left out when it isn't known (a merge an earlier pass or a person made).
+ */
+function mergedInStratum(changeId, commit) {
+  return {
+    status: mergedInStratumStatus(changeId),
+    note: `Merged by the workshop in Stratum (change ${changeId}`,
+    rest: `${commit ? `, commit ${commit.slice(0, 7)}` : ""}). Stratum pushes it to the GitHub mirror, whose push starts CI - Main Branch, which deploys it.`,
+  };
+}
+
 /** Mark a merged workshop task merged and close it. Safe to repeat. */
-async function finishIssue(stratum, issueNumber, prNumber, mergeSha) {
+async function finishIssue(stratum, issueNumber, { status, note, rest }) {
   const fresh = await stratum.get(issueNumber);
   if (fresh.status !== "open") return false;
   // Each step is skipped when an earlier pass already did it, so a pass that
   // failed half way is finished by the next one without doubling anything.
-  const merged = `merged in PR #${prNumber}`;
-  if (parseWorkshopSection(fresh.body)?.status !== merged) {
-    await stratum.update(issueNumber, { body: withWorkshopStatus(fresh.body ?? "", merged) });
+  if (parseWorkshopSection(fresh.body)?.status !== status) {
+    await stratum.update(issueNumber, { body: withWorkshopStatus(fresh.body ?? "", status) });
   }
-  const note = `Merged by the workshop in GitHub PR #${prNumber}`;
   const comments = await stratum.comments(issueNumber);
   if (!comments.some((comment) => comment.body?.startsWith(note))) {
-    await stratum.comment(
-      issueNumber,
-      `${note} (commit ${mergeSha.slice(0, 7)}). CI - Main Branch deploys it, and posts "Deployed to production" on the pull request when production has it.`,
-    );
+    await stratum.comment(issueNumber, `${note}${rest}`);
   }
   await stratum.update(issueNumber, { status: "closed" });
   return true;
@@ -1572,7 +1686,13 @@ async function reconcileMerged({ github, owner, repo, stratum, core }) {
       // Claimed (nothing done yet) or merged in this PR (an earlier pass got part way).
       const ours = status.startsWith("claimed") || status === `merged in pr #${pr.number}`;
       if (!issue || issue.status !== "open" || !ours) continue;
-      if (await finishIssue(stratum, issueNumber, pr.number, String(pr.merge_commit_sha ?? ""))) {
+      if (
+        await finishIssue(
+          stratum,
+          issueNumber,
+          mergedOnGithub(pr.number, String(pr.merge_commit_sha ?? "")),
+        )
+      ) {
         lines.push(`Closed SI-${issueNumber}, merged earlier in PR #${pr.number}.`);
       }
     }
@@ -1656,24 +1776,44 @@ async function noteParkedOnScoreboard({
 }
 
 /**
- * The workshop issue an accepted change was built for, if the merge pass may
- * promote it: no pull request yet, a `Workshop: SI-<n>` line in its
- * description, and opened by the workshop token's own user or one of that
- * user's agents. Anyone with access could open a change naming an issue; only
- * the workshop's own are promoted.
+ * The workshop issue a change was built for, if the workshop token's own user
+ * or one of that user's agents opened it: the `Workshop: SI-<n>` line in its
+ * description, or null. Anyone with access could open a change naming an
+ * issue; only the workshop's own count.
  */
-export function promotableWorkshopIssue(change, trusted) {
+export function ownWorkshopChangeIssue(change, trusted) {
   if (!change || !trusted) return null;
-  if (change.githubPrNumber) return null;
-  if (change.status === "approved" && change.evalPassed !== true) return null;
-  if (change.status !== "accepted" && change.status !== "approved") return null;
-  // Accepted at an older revision: the workspace moved on, so Stratum would
-  // refuse the promotion as stale. That is the builder's to re-evaluate.
-  if (!change.evaluatedSha || change.evaluatedSha !== change.workspaceHeadSha) return null;
   const byOwnAgent = typeof change.agentId === "string" && trusted.agentIds.has(change.agentId);
   const byOwnUser = !change.agentId && change.createdByUserId === trusted.userId;
   if (!byOwnAgent && !byOwnUser) return null;
   return workshopIssueNumber(change.description);
+}
+
+/**
+ * The workshop issue an accepted or approved change was built for, if it is
+ * the workshop's own (see `ownWorkshopChangeIssue`) and its verdict holds for
+ * the commit its workspace is at. An approved change also needs its gates
+ * passed. Forge mode merges these in Stratum (SI-297); layer mode promotes
+ * the ones with no pull request yet (`promotableWorkshopIssue`).
+ */
+export function mergeableWorkshopIssue(change, trusted) {
+  if (!change || !trusted) return null;
+  if (change.status === "approved" && change.evalPassed !== true) return null;
+  if (change.status !== "accepted" && change.status !== "approved") return null;
+  // Accepted at an older revision: the workspace moved on, so Stratum would
+  // refuse it as stale. That is the builder's to re-evaluate.
+  if (!change.evaluatedSha || change.evaluatedSha !== change.workspaceHeadSha) return null;
+  return ownWorkshopChangeIssue(change, trusted);
+}
+
+/**
+ * The workshop issue an accepted change was built for, if the merge pass may
+ * promote it: no pull request yet, and mergeable (`mergeableWorkshopIssue`).
+ */
+export function promotableWorkshopIssue(change, trusted) {
+  if (!change || !trusted) return null;
+  if (change.githubPrNumber) return null;
+  return mergeableWorkshopIssue(change, trusted);
 }
 
 /**
@@ -1789,6 +1929,414 @@ async function promoteAccepted({ stratum, scoreboard, core }) {
   return lines;
 }
 
+/** The branch Stratum pushes a forge-mode change to so its GitHub checks run (SI-301). */
+export const CHECKS_BRANCH_PREFIX = "stratum/checks/";
+
+/**
+ * How far back the forge reconcile step looks for merged changes whose task
+ * is still open. Longer than a weekend; short enough that an old merge never
+ * closes a task someone claimed again for a new attempt.
+ */
+export const STRATUM_RECONCILE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+
+/**
+ * Where this pass merges (SI-297), from Stratum's answer about the project's
+ * push mirror (GET /api/projects/:namespace/:slug/mirror):
+ *
+ *   - `forge`: an enabled mirror to this very repository. Changes merge in
+ *     Stratum; GitHub's `main` is a mirror only Stratum pushes to.
+ *   - `layer`: no mirror, or a disabled one. Changes merge on GitHub, as before.
+ *   - `unknown`: anything else (an answer that can't be read, a mirror to
+ *     another repository). The pass merges and promotes nothing: it never falls
+ *     back to GitHub when it can't tell.
+ *
+ * `override` is WORKSHOP_MERGE_IN: `stratum` or `github` decides without the
+ * read; any other non-empty value is unknown.
+ */
+export function mergeMode({ mirror, owner, repo, override }) {
+  const forced = typeof override === "string" ? override.trim() : "";
+  if (forced === "stratum") return { mode: "forge", reason: "WORKSHOP_MERGE_IN is stratum" };
+  if (forced === "github") return { mode: "layer", reason: "WORKSHOP_MERGE_IN is github" };
+  if (forced) {
+    return {
+      mode: "unknown",
+      reason: "WORKSHOP_MERGE_IN is set, but to neither stratum nor github",
+    };
+  }
+  if (!mirror || typeof mirror !== "object" || !("mirror" in mirror)) {
+    return { mode: "unknown", reason: "Stratum's answer about the project's mirror can't be read" };
+  }
+  const target = mirror.mirror;
+  if (target === null) return { mode: "layer", reason: "the project has no push mirror" };
+  if (typeof target !== "object" || typeof target.enabled !== "boolean") {
+    return { mode: "unknown", reason: "Stratum's answer about the project's mirror can't be read" };
+  }
+  if (!target.enabled) return { mode: "layer", reason: "the project's push mirror is disabled" };
+  const here = `${owner}/${repo}`;
+  if (typeof target.repo !== "string" || target.repo.toLowerCase() !== here.toLowerCase()) {
+    return {
+      mode: "unknown",
+      reason: `the project mirrors to a repository other than ${here}`,
+    };
+  }
+  return { mode: "forge", reason: `the project mirrors to ${here}` };
+}
+
+/** Read the mode for this pass. A read that fails is `unknown`. */
+async function detectMergeMode({ stratum, owner, repo, core }) {
+  const override = process.env.WORKSHOP_MERGE_IN;
+  if (override) return mergeMode({ override, owner, repo });
+  try {
+    return mergeMode({ mirror: await stratum.mirror(), owner, repo });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    core.warning(`Could not read the project's mirror from Stratum: ${message}`);
+    return { mode: "unknown", reason: `the project's mirror could not be read (${message})` };
+  }
+}
+
+/**
+ * What one reason Stratum gives for a protection refusal asks for: `person`
+ * (an approval only a person can give), `wait` (a check still running, a read
+ * to try again) or `blocked` (anything else: a failed gate or check, a missing
+ * or stale result that needs the change evaluated again). An unknown reason
+ * reads as blocked, so it is never waited on forever.
+ */
+export function protectionReasonKind(reason) {
+  const text = typeof reason === "string" ? reason.trim() : "";
+  if (/^Requires \d+ approvals?, has \d+$/.test(text)) return "person";
+  if (
+    text === "Evaluation is still pending" ||
+    /^Required check '.*' is (queued|still running)$/.test(text) ||
+    /; try again$/.test(text)
+  ) {
+    return "wait";
+  }
+  return "blocked";
+}
+
+/** Refusal codes from POST /api/changes/:id/merge, by what they ask for. */
+const MERGE_WAIT_CODES = [
+  "EVALUATION_PENDING",
+  "MERGE_FROZEN",
+  "MERGE_FREEZE_UNVERIFIABLE",
+  "BASE_UNVERIFIABLE",
+  "WORKSPACE_UNVERIFIABLE",
+];
+const MERGE_BLOCKED_CODES = [
+  "STALE_WORKSPACE",
+  "STALE_BASE",
+  "WORKSPACE_BEHIND",
+  "MERGE_CONFLICT",
+  "EVALUATION_MISSING",
+];
+const MERGE_PERSON_CODES = ["EXTERNAL_NOT_IMPORTED", "PR_HEAD_MOVED"];
+
+/**
+ * What Stratum's answer to a merge means for the merge pass (SI-297):
+ *
+ *   - `merged`: it merged.
+ *   - `reverted`: it merged, and the project's post-merge check reverted it.
+ *   - `wait`: something is still running, or a read to try again next pass.
+ *   - `blocked`: needs a builder (a failing gate, a conflict, a stale change).
+ *   - `person`: only a person can move it (an approval).
+ *   - `error`: anything else.
+ */
+export function stratumMergeOutcome(result) {
+  const message = result?.message ? [result.message] : [];
+  if (result?.ok && result.merged) {
+    if (result.postMerge?.status === "reverted") {
+      return {
+        action: "reverted",
+        reasons: [
+          `the post-merge check reverted it${result.postMerge.reason ? `: ${result.postMerge.reason}` : ""}`,
+        ],
+      };
+    }
+    return { action: "merged", reasons: [] };
+  }
+  const code = result?.code ?? "";
+  if (result?.status === 403 && code === "PROTECTION_BLOCKED") {
+    const reasons = result.reasons?.length ? result.reasons : message;
+    const kinds = reasons.map(protectionReasonKind);
+    if (kinds.length === 0 || kinds.includes("blocked")) return { action: "blocked", reasons };
+    if (kinds.includes("person")) return { action: "person", reasons };
+    return { action: "wait", reasons };
+  }
+  if (MERGE_WAIT_CODES.includes(code)) return { action: "wait", reasons: message };
+  if (MERGE_BLOCKED_CODES.includes(code)) return { action: "blocked", reasons: message };
+  if (MERGE_PERSON_CODES.includes(code)) return { action: "person", reasons: message };
+  return {
+    action: "error",
+    reasons: [
+      `Stratum answered ${[result?.status, code].filter(Boolean).join(" ")}${result?.message ? `: ${result.message}` : ""}`,
+    ],
+  };
+}
+
+/**
+ * Reviewers whose latest verdict on a Stratum change requests changes. A
+ * later approval replaces a request from the same reviewer; a comment-only
+ * review doesn't, as GitHub counts it.
+ */
+export function requestingReviewers(reviews) {
+  const latest = new Map();
+  for (const review of reviews ?? []) {
+    if (typeof review?.reviewerId !== "string") continue;
+    if (review.verdict === "comment" && latest.has(review.reviewerId)) continue;
+    latest.set(review.reviewerId, review.verdict);
+  }
+  return [...latest.entries()]
+    .filter(([, verdict]) => verdict === "request_changes")
+    .map(([reviewer]) => reviewer);
+}
+
+/** Unresolved comment threads on a Stratum change: roots not marked resolved. */
+export function unresolvedStratumThreads(comments) {
+  return (comments ?? []).filter(
+    (comment) => !comment?.parentCommentId && comment?.resolved !== true,
+  ).length;
+}
+
+/**
+ * The files a forge-mode change touches, as GitHub lists them. Stratum's API
+ * doesn't list a change's files, but in forge mode it pushes the evaluated
+ * commit to this repository as `stratum/checks/<change id>` and opens a draft
+ * pull request from it so the GitHub checks run (SI-301). That pull request's
+ * file list is the change's, when it is this repository's own branch into
+ * `main` and its head is exactly the change's evaluated commit. Anything else
+ * answers `{ ok: false, reason }`, and the change is left for a person: a
+ * change that edits `.github/` isn't pushed at all, so it never gets here.
+ */
+async function forgeChangedFiles({ github, owner, repo, change }) {
+  const id = changeIdText(change?.id);
+  if (!id) return { ok: false, reason: "its change id isn't one Stratum writes" };
+  const branch = `${CHECKS_BRANCH_PREFIX}${id}`;
+  const here = `${owner}/${repo}`.toLowerCase();
+  const ours = (pr) =>
+    pr?.state === "open" &&
+    pr.head?.ref === branch &&
+    String(pr.head?.repo?.full_name ?? "").toLowerCase() === here &&
+    pr.base?.ref === "main" &&
+    String(pr.base?.repo?.full_name ?? "").toLowerCase() === here;
+  const { data: listed } = await github.rest.pulls.list({
+    owner,
+    repo,
+    state: "open",
+    head: `${owner}:${branch}`,
+    base: "main",
+    per_page: 10,
+  });
+  const found = (listed ?? []).filter(ours);
+  if (found.length !== 1) {
+    return { ok: false, reason: "no checks pull request on GitHub lists its files" };
+  }
+  const { data: pr } = await github.rest.pulls.get({
+    owner,
+    repo,
+    pull_number: found[0].number,
+  });
+  if (!ours(pr) || !change.evaluatedSha || pr.head?.sha !== change.evaluatedSha) {
+    return {
+      ok: false,
+      reason: "its checks pull request on GitHub isn't at the change's evaluated commit",
+    };
+  }
+  const files = await paginate(github, github.rest.pulls.listFiles, {
+    owner,
+    repo,
+    pull_number: pr.number,
+  });
+  // GitHub lists at most 3,000 files, as in mergeDecision.
+  if (!Number.isInteger(pr.changed_files) || files.length < pr.changed_files) {
+    return {
+      ok: false,
+      reason: `GitHub listed ${files.length} of its ${pr.changed_files} changed files`,
+    };
+  }
+  return { ok: true, files };
+}
+
+/** A change title as one short line for the scoreboard. */
+const oneLine = (text) =>
+  String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+
+/**
+ * Changes merged in Stratum lately whose workshop task an earlier pass couldn't
+ * finish (Stratum answered the merge, then failed on the task): finish it now.
+ * The forge-mode twin of `reconcileMerged`. Only the workshop's own changes,
+ * for its own open tasks that are still claimed, or marked merged by this
+ * change.
+ */
+async function reconcileStratumMerged({ stratum, trusted, core, now = new Date() }) {
+  const lines = [];
+  try {
+    const changes = await stratum.changes("merged", { limit: 100 });
+    for (const change of changes) {
+      const id = changeIdText(change?.id);
+      if (!id) continue;
+      const at = Date.parse(change.mergedAt ?? "");
+      if (Number.isNaN(at) || now.getTime() - at > STRATUM_RECONCILE_WINDOW_MS) continue;
+      const issueNumber = ownWorkshopChangeIssue(change, trusted);
+      if (issueNumber === null) continue;
+      const issue = await stratum.get(issueNumber).catch(() => null);
+      if (!issue || issue.status !== "open" || !isTrustedStratumAuthor(issue, trusted)) continue;
+      const status = parseWorkshopSection(issue.body)?.status?.toLowerCase() ?? "";
+      const ours =
+        status.startsWith("claimed") || status === mergedInStratumStatus(id).toLowerCase();
+      if (!ours) continue;
+      if (await finishIssue(stratum, issueNumber, mergedInStratum(id, ""))) {
+        lines.push(`Closed SI-${issueNumber}, merged earlier in Stratum (change ${id}).`);
+      }
+    }
+  } catch (error) {
+    core.warning(
+      `Could not reconcile changes merged in Stratum: ${error instanceof Error ? error.message : error}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * Whether a forge-mode change may merge now, read from Stratum (and its file
+ * list from its checks pull request): `{ action, reasons }`, with action
+ * `merge`, `wait`, `blocked` or `skip`. Stratum's merge itself enforces the
+ * project's protections (gates, required checks, approvals); this adds what
+ * the GitHub path checks and Stratum's merge doesn't: the AI review has
+ * finished, nobody requested changes, no thread is open, and nothing is out of
+ * bounds.
+ */
+async function forgeMergeReadiness({ github, owner, repo, stratum, trusted, listed, issueNumber }) {
+  const view = await stratum.change(listed.id);
+  const fresh = view?.change;
+  if (
+    mergeableWorkshopIssue(fresh, trusted) !== issueNumber ||
+    fresh.id !== listed.id ||
+    fresh.evaluatedSha !== listed.evaluatedSha
+  ) {
+    return { action: "wait", reasons: ["the change moved since it was listed"] };
+  }
+  if (view.reviewPending !== false) {
+    return { action: "wait", reasons: ["Stratum's AI review is still running"] };
+  }
+  const requesting = requestingReviewers(await stratum.changeReviews(fresh.id));
+  if (requesting.length > 0) {
+    return { action: "blocked", reasons: [`changes requested by ${requesting.join(", ")}`] };
+  }
+  const unresolved = unresolvedStratumThreads(await stratum.changeComments(fresh.id));
+  if (unresolved > 0) {
+    return { action: "blocked", reasons: [`${unresolved} unresolved comment thread(s)`] };
+  }
+  // Last, so the file list is read as close to the merge as it can be.
+  const files = await forgeChangedFiles({ github, owner, repo, change: fresh });
+  if (!files.ok) return { action: "skip", reasons: [`${files.reason}; a person handles it`] };
+  const outside = outOfBoundsPaths(files.files);
+  if (outside.length > 0) {
+    return {
+      action: "skip",
+      reasons: [`touches out-of-bounds paths (${outside.join(", ")}); a person handles it`],
+    };
+  }
+  return { action: "merge", reasons: [] };
+}
+
+/**
+ * The merge pass in forge mode (SI-297): accepted workshop changes merge in
+ * Stratum, under the project's merge protections. Nothing is promoted (forge
+ * mode refuses promotion), and GitHub's pull requests, the Claude Code review
+ * dispatch and the CI dispatch are left alone: Stratum's push to the mirror
+ * starts `ci.yml` itself. One change's failure never stops the others.
+ */
+async function forgeMergePass({ github, owner, repo, stratum, scoreboard, core }) {
+  const lines = [];
+  let merged = 0;
+  let trusted;
+  let changes;
+  try {
+    trusted = await trustedAuthors(stratum);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : error;
+    core.warning(`Could not read who the workshop trusts: ${message}`);
+    lines.push(`Merged nothing: could not read who the workshop trusts (${message}).`);
+    return { lines, merged };
+  }
+  lines.push(...(await reconcileStratumMerged({ stratum, trusted, core })));
+  try {
+    changes = [...(await stratum.changes("accepted")), ...(await stratum.changes("approved"))];
+  } catch (error) {
+    const message = error instanceof Error ? error.message : error;
+    core.warning(`Could not list accepted changes: ${message}`);
+    lines.push(`Merged nothing: could not list accepted changes (${message}).`);
+    return { lines, merged };
+  }
+  for (const listed of changes) {
+    const issueNumber = mergeableWorkshopIssue(listed, trusted);
+    if (issueNumber === null || !changeIdText(listed.id)) continue;
+    const label = `SI-${issueNumber} (change ${listed.id})`;
+    try {
+      const issue = await stratum.get(issueNumber);
+      const status = parseWorkshopSection(issue?.body)?.status.toLowerCase() ?? "";
+      // Only the workshop's own open task that it holds now: a parked task, or
+      // one a person took back, is left as it is.
+      if (!isTrustedStratumAuthor(issue, trusted)) continue;
+      if (issue?.status !== "open" || !status.startsWith("claimed")) continue;
+
+      const ready = await forgeMergeReadiness({
+        github,
+        owner,
+        repo,
+        stratum,
+        trusted,
+        listed,
+        issueNumber,
+      });
+      if (ready.action !== "merge") {
+        lines.push(`${label}: ${ready.action} (${ready.reasons.join("; ")}).`);
+        continue;
+      }
+
+      const result = await stratum.merge(listed.id);
+      const outcome = stratumMergeOutcome(result);
+      const why = outcome.reasons.join("; ");
+      if (outcome.action === "merged") {
+        merged += 1;
+        const short = result.commit.slice(0, 7);
+        const title = oneLine(listed.title);
+        lines.push(`${label}: merged in Stratum${short ? ` as ${short}` : ""}.`);
+        try {
+          await finishIssue(stratum, issueNumber, mergedInStratum(listed.id, result.commit));
+          if (scoreboard) {
+            await stratum.comment(
+              scoreboard,
+              `${MERGED_MARKER} SI-${issueNumber} in Stratum change ${listed.id}${title ? ` (${title})` : ""}${short ? `, commit ${short}` : ""}`,
+            );
+          }
+        } catch (error) {
+          // The next pass's reconcile step finishes it.
+          core.warning(
+            `Merged ${label}, but could not update SI-${issueNumber}: ${error instanceof Error ? error.message : error}`,
+          );
+        }
+      } else if (outcome.action === "reverted") {
+        lines.push(
+          `${label}: blocked (merged as ${result.commit.slice(0, 7)}, then ${why}; it needs a new change).`,
+        );
+      } else if (outcome.action === "person") {
+        lines.push(`${label}: needs a person (${why}); left as it is.`);
+      } else {
+        lines.push(`${label}: ${outcome.action} (${why}).`);
+      }
+    } catch (error) {
+      core.warning(`${label}: ${error instanceof Error ? error.message : error}`);
+      lines.push(`${label}: error (${error instanceof Error ? error.message : error}).`);
+    }
+  }
+  return { lines, merged };
+}
+
 /**
  * @param {{ github: any, context: any, core: any }} args The github-script globals.
  */
@@ -1799,6 +2347,26 @@ export async function mergePass({ github, context, core }) {
   const scoreboard = Number(process.env.WORKSHOP_SCOREBOARD);
   const lines = [];
   let merged = 0;
+
+  // Where this pass merges (SI-297). Unknown merges and promotes nothing.
+  const mode = await detectMergeMode({ stratum, owner, repo, core });
+  if (mode.mode === "unknown") {
+    lines.push(
+      `Merged and promoted nothing: the merge mode is unknown (${mode.reason}). The merge pass never falls back to merging on GitHub when it can't tell.`,
+    );
+    await writeMergeSummary(core, merged, lines, "");
+    return;
+  }
+  if (mode.mode === "forge") {
+    const forge = await forgeMergePass({ github, owner, repo, stratum, scoreboard, core });
+    await writeMergeSummary(
+      core,
+      forge.merged,
+      [`Forge mode (${mode.reason}): changes merge in Stratum.`, ...forge.lines],
+      "",
+    );
+    return;
+  }
 
   // Catch up on what an earlier pass couldn't finish: a merged workshop pull
   // request whose issue is still open, and a main whose head CI never started.
@@ -1913,7 +2481,7 @@ export async function mergePass({ github, context, core }) {
         const mergedLine = `${MERGED_MARKER} SI-${issueNumber} in PR #${pr.number} (${pr.title}), commit ${String(result.sha).slice(0, 7)}`;
         lines.push(`${label}: merged as ${String(result.sha).slice(0, 7)}.`);
         try {
-          await finishIssue(stratum, issueNumber, pr.number, String(result.sha));
+          await finishIssue(stratum, issueNumber, mergedOnGithub(pr.number, String(result.sha)));
           if (scoreboard) await stratum.comment(scoreboard, mergedLine);
         } catch (error) {
           // The next pass's reconcile step finishes it.
@@ -1941,9 +2509,14 @@ export async function mergePass({ github, context, core }) {
     }
   }
 
+  await writeMergeSummary(core, merged, lines, "No workshop pull requests open.");
+}
+
+/** The merge pass's output and its job summary. */
+async function writeMergeSummary(core, merged, lines, empty) {
   core.setOutput("merged", String(merged));
   core.summary.addRaw(
-    `### Merge pass\n\n${lines.length ? lines.map((line) => `- ${line}`).join("\n") : "No workshop pull requests open."}\n`,
+    `### Merge pass\n\n${lines.length ? lines.map((line) => `- ${line}`).join("\n") : empty}\n`,
   );
   await core.summary.write();
 }

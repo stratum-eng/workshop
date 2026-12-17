@@ -139,7 +139,18 @@ at a time: a run that is waiting is replaced by the next, never stacked.
 1. **Gate** (`scripts/workshop.mjs`, no model): hours, the off switches, an open
    GitHub issue labelled `release-blocked` (no merges while it is open), today's
    scoreboard issue, and how many tasks today has started.
-2. **Merge pass** (no model). First, an **accepted change with no pull request**,
+2. **Merge pass** (no model). It first asks Stratum where the project merges
+   (SI-297). An enabled push mirror to the calling repository means **forge
+   mode**: changes merge in Stratum, and the steps below under "In forge mode"
+   apply. No mirror, or a disabled one, means **layer mode**: changes merge on
+   GitHub, as described next. If Stratum's answer can't be read, or the mirror
+   points at another repository, the pass merges and promotes nothing and says
+   so in its summary; it never falls back to merging on GitHub when it can't
+   tell. A caller can set `WORKSHOP_MERGE_IN` to `stratum` or `github` in the
+   merge step's environment to decide without asking; any other value stops
+   the pass the same way.
+
+   **In layer mode**, an **accepted change with no pull request**,
    evaluated at its workspace's head, is promoted to a draft, when its description has a `Workshop: SI-<n>` line,
    its issue is an open, claimed workshop task, and the workshop token's own user
    or one of that user's agents opened both (SI-212). A builder run that stopped
@@ -174,6 +185,36 @@ at a time: a run that is waiting is replaced by the next, never stacked.
    pass also catches up on what an earlier one couldn't finish: it starts
    `ci.yml` if `main`'s head has no run, and closes the issue of a recently
    merged workshop pull request that is still open.
+
+   **In forge mode**, nothing is promoted (Stratum refuses promotion there),
+   and the pass leaves GitHub's pull requests alone: it marks nothing ready,
+   starts no Claude Code review and dispatches no `ci.yml`, because Stratum's
+   push to the mirror starts `ci.yml` itself. For each accepted change (or
+   approved change whose gates passed), evaluated at its workspace's head, whose
+   description has a `Workshop: SI-<n>` line, opened by the workshop token's own
+   user or one of that user's agents, for an open, claimed workshop task the
+   same people opened:
+   - it waits while Stratum's AI review of the change is still running;
+   - a reviewer's request for changes, or an unresolved comment thread on the
+     change in Stratum, leaves it for a builder;
+   - it reads the change's files from the draft pull request Stratum opens on
+     the calling repository from `stratum/checks/<change id>` so the GitHub
+     checks run, and only when that pull request's head is the change's
+     evaluated commit, because Stratum's API doesn't list a change's files. A
+     change with no such pull request, or one that touches anything out of
+     bounds (the old path of a rename included), is left for a person;
+   - otherwise it asks Stratum to merge the change, never forced. Stratum's
+     merge protections decide: the required gates and checks must pass and any
+     required approval must be there. Its issue's status becomes `merged in
+     Stratum (change chg_...)`, the issue gets a comment and is closed, and the
+     scoreboard gets a `workshop-merged:` line. A refusal is reported in the
+     summary: a check still running or a merge freeze waits for the next pass, a
+     failed check or a conflict is left for a builder, and a missing approval is
+     left for a person. A merge the project's post-merge check reverted is
+     reported, and the task stays open.
+
+   Each forge pass also closes the task of a change merged in Stratum in the
+   last three days whose issue an earlier pass couldn't finish.
 3. **Foreman**: Claude Code with `foreman.md`. Triage, contracts, and a plan.
 4. **Plan** (no model): keeps the assignments that fit the slots and the day's
    cap, checks each against its issue, and logs each new task on the
@@ -185,6 +226,10 @@ at a time: a run that is waiting is replaced by the next, never stacked.
    scoreboard.
 
 ## Why the merge is a script
+
+This section is about layer mode. In forge mode the merge pass merges in
+Stratum through its API, and Stratum pushes the result to the mirror with its
+GitHub App, which starts `ci.yml` as any push does.
 
 Code reaches GitHub only through Stratum: a role run works in a Stratum
 workspace, opens a change, passes its gates and the judge, and promotes it, and
