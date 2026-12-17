@@ -34,7 +34,10 @@ here, a reusable workflow the calling repository starts from its own
    and the day's task cap.
 2. A **merge pass** (plain code) marks green workshop pull requests ready,
    starts their Claude Code review, squash-merges the ones whose reviews are done
-   with nothing unresolved, closes their issues and starts the deploy.
+   with nothing unresolved, closes their issues and starts the deploy. When the
+   Stratum project mirrors to GitHub (forge mode), it merges accepted workshop
+   changes in Stratum instead, under the project's merge protections, and
+   leaves GitHub's pull requests alone.
 3. A fresh **foreman** runs `foreman.md` and returns a plan: which issue, in
    which role.
 4. The workflow starts one fresh session per assignment, in its role:
@@ -108,7 +111,7 @@ The workshop never edits `.github/`, `.stratum/`, `wrangler.toml`,
 `.yarnrc.yml` or `bunfig.toml` in any folder (a dependency or package manager
 change runs code during installs in CI). Issues that need them go to the engineering
 manager, who runs them as ordinary tasks outside the workshop. The merge pass
-leaves any pull request that touches them for a person.
+leaves any pull request or Stratum change that touches them for a person.
 
 ## The rules every role follows
 
